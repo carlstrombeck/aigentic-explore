@@ -34,6 +34,12 @@ something that happens bit by bit.
 
 ## Keeping up with upstream
 
+**Paused since 2026-12-05.** `stevewerme/aigentic` stopped answering
+anonymous reads that day: `git ls-remote` asks for credentials, which is
+how GitHub answers for a repository that is private, renamed or deleted.
+On 2026-11-15 it still answered. `main` holds upstream up to that date.
+No merges and no offers upstream until it answers again.
+
 - `upstream` is `https://github.com/stevewerme/aigentic`. Merge
   `upstream/main` into `main` at least weekly, and before starting a
   slice of `docs/PLAN-portfolio.md`. Merge commits only, no rebases, so
@@ -48,6 +54,11 @@ something that happens bit by bit.
   code the fork no longer has to carry.
 
 ## Open items
+
+- [ ] **Whether the fork stays a fork.** If upstream stays unreachable,
+  nothing is left to merge, and "nothing is renamed" no longer pays for
+  itself. The fork can then take its own name. Decide once it's clear
+  upstream is not coming back.
 
 - [ ] **Who the product is for.** "Several projects in parallel" is the
   mechanism. The product is a person with a real portfolio: your own
