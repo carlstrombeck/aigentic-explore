@@ -59,6 +59,11 @@ api_key_env = "ANTHROPIC_API_KEY"
 # [display]                               # how much of a tool result the terminal shows
 # result_lines = 3                        # lines before truncating
 # result_bytes = 600                      # bytes before truncating
+
+# [portfolio]                             # background jobs across every project the daemon serves
+# max_jobs = 4                            # run at once; an approved job past it waits, queued
+# daily_budget_usd = 20.0                 # every thread's spend per UTC day; past it a queued job
+                                          # does not start (absent: no daily limit)
 ```
 
 The phase 0 flat form (top-level `base_url`, `model`, `api_key_env`) still

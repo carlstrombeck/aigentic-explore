@@ -196,6 +196,10 @@ pub struct ThreadTable {
     /// one run before stopping it: [`crate::jobs::JOB_TICK`] and
     /// [`crate::jobs::JOB_DEADLINE`] unless a test installed its own.
     job_limits: Mutex<(Duration, Duration)>,
+    /// One permit per job allowed to run at once (`[portfolio] max_jobs`).
+    /// A job's driver holds its permit from before the job is seeded
+    /// until its return is posted.
+    job_slots: Arc<tokio::sync::Semaphore>,
     /// Each project's brief one-liner, by root and the mtime it was read
     /// at (issue #123). A `stat` per project per build or switch is
     /// cheap; a read happens only when the file changed, and `None` — no
@@ -347,6 +351,7 @@ impl ThreadTable {
         // daemon that starts over a tree another one wrote sees every
         // log that is there now (issue #9).
         let index = scan_index(&threads_base, &server);
+        let job_slots = Arc::new(tokio::sync::Semaphore::new(config.portfolio.max_jobs));
         Self {
             config,
             config_dir,
@@ -359,6 +364,7 @@ impl ThreadTable {
             runs: Arc::new(Runs::new()),
             run_deps: Mutex::new(Arc::new(ProdDeps)),
             job_limits: Mutex::new((crate::jobs::JOB_TICK, crate::jobs::JOB_DEADLINE)),
+            job_slots,
             brief_cache: Mutex::new(HashMap::new()),
             build_lock: AsyncMutex::new(()),
             profile_override: None,
@@ -1582,6 +1588,33 @@ impl ThreadTable {
             .into_iter()
             .filter(|(id, of)| *of == front && *id <= job)
             .count()
+    }
+
+    /// The slots background jobs take turns in.
+    pub(crate) fn job_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        self.job_slots.clone()
+    }
+
+    /// `[portfolio] daily_budget_usd`, when the config sets one.
+    pub(crate) fn daily_budget(&self) -> Option<f64> {
+        self.config.portfolio.daily_budget_usd
+    }
+
+    /// What every thread the index knows spent on `day` (UTC): the prices
+    /// the runtime stamped on model calls made that day. A log that
+    /// cannot be read counts as nothing spent.
+    pub fn spent_on(&self, day: time::Date) -> f64 {
+        let ids: Vec<Ulid> = self
+            .index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.events_from(id, 0).ok())
+            .map(|events| crate::jobs::spent_on(&events, day))
+            .sum()
     }
 
     /// Every job thread the index knows, with the front thread it reports

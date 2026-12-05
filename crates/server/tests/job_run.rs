@@ -190,6 +190,11 @@ struct Rig {
 /// A daemon over one project `p`, priced, with `router` answering every
 /// model call.
 fn rig(router: Router) -> Rig {
+    rig_with(router, "")
+}
+
+/// [`rig`], with `portfolio` as the body of the config's `[portfolio]`.
+fn rig_with(router: Router, portfolio: &str) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("p");
     std::fs::create_dir_all(root.join(".aigentic")).unwrap();
@@ -199,9 +204,9 @@ fn rig(router: Router) -> Rig {
     )
     .unwrap();
     let threads = dir.path().join("threads");
-    let config = Config::parse(
-        "default_profile = \"a\"\n[profiles.a]\nbase_url = \"u\"\nmodel = \"m\"\napi_key_env = \"K\"\n[profiles.a.prices]\ninput = 3.0\noutput = 15.0\n",
-    )
+    let config = Config::parse(&format!(
+        "default_profile = \"a\"\n[profiles.a]\nbase_url = \"u\"\nmodel = \"m\"\napi_key_env = \"K\"\n[profiles.a.prices]\ninput = 3.0\noutput = 15.0\n[portfolio]\n{portfolio}\n",
+    ))
     .unwrap();
     let server = ServerConfig {
         listen: "unix".into(),
@@ -576,4 +581,178 @@ async fn a_read_only_jobs_thread_is_offered_no_write_tool() {
         "{offered:?}"
     );
     assert!(offered[0].iter().any(|t| t == "bash"), "{offered:?}");
+}
+
+/// Answer the job proposal `notices` is about to park on, with yes.
+async fn say_yes(mailbox: &Mailbox, notices: &mut mpsc::UnboundedReceiver<Notice>) {
+    let parked = until(notices, |n| {
+        matches!(
+            n,
+            Notice::State {
+                state: ThreadState::AwaitingSwitch { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    let Notice::State {
+        state: ThreadState::AwaitingSwitch { call_id, .. },
+        ..
+    } = parked
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        ask(mailbox, |reply| Mail::AnswerSwitch {
+            by: steve(),
+            call_id,
+            answer: SwitchAnswer::Yes,
+            ctx: SwitchCtx::none(),
+            reply,
+        })
+        .await,
+        Response::Ok
+    );
+}
+
+fn seeded(events: &[Event]) -> Option<&Event> {
+    events.iter().find(|e| e.kind == EventKind::UserMessage)
+}
+
+/// The daily budget is checked when a job would start, from every log's
+/// spend that day. The front's own proposal already spent past a tiny
+/// budget, so the approved job is refused: its return says why, and its
+/// thread is never seeded, so it costs nothing.
+#[tokio::test]
+async fn a_job_past_the_daily_budget_never_starts() {
+    let rig = rig_with(
+        Router::new(proposes_a_job(), vec![say(JOB_WORDS)]),
+        "daily_budget_usd = 0.001",
+    );
+    let front = approve_and_wait(&rig).await;
+
+    let posted = returns(&events(&rig.threads, front));
+    assert_eq!(posted.len(), 1, "one return: {posted:?}");
+    assert_eq!(posted[0].outcome, JobOutcome::Stopped);
+    assert!(
+        posted[0].summary.contains("never started")
+            && posted[0].summary.contains("daily_budget_usd"),
+        "{}",
+        posted[0].summary
+    );
+    assert_eq!(posted[0].cost_usd, 0.0);
+    let child_events = events(&rig.threads, posted[0].job_thread);
+    assert!(seeded(&child_events).is_none(), "{child_events:?}");
+    assert_eq!(
+        rig.router.job.lock().unwrap().len(),
+        1,
+        "the job's model was never called"
+    );
+}
+
+/// With one slot, a second approved job waits, listed as queued and
+/// unseeded, until the first returns; then it runs. Both jobs' models
+/// never answer, so each is stopped at its deadline.
+#[tokio::test]
+async fn a_job_past_the_cap_waits_queued_for_a_slot() {
+    let front_script = vec![
+        call(
+            "job-1",
+            "start_job",
+            json!({"task": "list the callers", "brief": BRIEF, "read_only": true}),
+        ),
+        say("The first job is under way."),
+        call(
+            "job-2",
+            "start_job",
+            json!({"task": "list the callers again", "brief": BRIEF, "read_only": true}),
+        ),
+        say("The second job is queued."),
+    ];
+    let rig = rig_with(Router::new(front_script, Vec::new()), "max_jobs = 1");
+    rig.table
+        .with_job_limits(Duration::from_millis(20), Duration::from_secs(2));
+    let (front, mailbox, mut notices) = front(&rig).await;
+
+    post(&mailbox, "Who calls parse_config?").await;
+    say_yes(&mailbox, &mut notices).await;
+    until(&mut notices, |n| {
+        matches!(
+            n,
+            Notice::State {
+                state: ThreadState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    post(&mailbox, "And once more?").await;
+    say_yes(&mailbox, &mut notices).await;
+
+    // The second job's thread is made at once; it holds no message yet.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let waiting = loop {
+        let unseeded: Vec<Ulid> = job_threads(&rig.threads)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| seeded(&events(&rig.threads, *id)).is_none())
+            .collect();
+        if job_threads(&rig.threads).len() == 2 && unseeded.len() == 1 {
+            break unseeded[0];
+        }
+        assert!(tokio::time::Instant::now() < deadline, "two job threads");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        rig.table.runs().working().state_of(waiting),
+        Some(Some(aigentic_api::JobState::Queued)),
+        "the waiting job is listed as queued"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let posted = loop {
+        let posted = returns(&events(&rig.threads, front));
+        if posted.len() == 2 {
+            break posted;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "both returns");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(posted[1].job_thread, waiting, "the queued job returns last");
+    assert!(posted.iter().all(|p| p.outcome == JobOutcome::Stopped));
+    let first_return = events(&rig.threads, front)
+        .into_iter()
+        .find(|e| e.kind == EventKind::JobFinished)
+        .unwrap();
+    let second_seed = seeded(&events(&rig.threads, waiting))
+        .expect("the queued job ran once a slot freed")
+        .clone();
+    assert!(
+        second_seed.created_at >= first_return.created_at,
+        "the second job was seeded only after the first returned"
+    );
+}
+
+/// A job whose thread was made but never seeded (the daemon stopped while
+/// it waited for a slot) gets a return at start-up saying it never
+/// started, exactly once.
+#[tokio::test]
+async fn a_job_left_queued_by_a_stopped_daemon_is_returned_at_start_up() {
+    let rig = rig(Router::new(Vec::new(), Vec::new()));
+    let front = rig.table.create("p", steve(), true).await.unwrap().id;
+    let root = rig.table.root_of_thread(front).unwrap();
+    let child = rig.table.create_job(front, "p", &root, steve()).unwrap();
+
+    aigentic_server::jobs::post_unreturned(rig.table.clone()).await;
+    aigentic_server::jobs::post_unreturned(rig.table.clone()).await;
+
+    let posted = returns(&events(&rig.threads, front));
+    assert_eq!(posted.len(), 1, "one return: {posted:?}");
+    assert_eq!(posted[0].job_thread, child);
+    assert_eq!(posted[0].outcome, JobOutcome::Stopped);
+    assert!(
+        posted[0].summary.contains("never started"),
+        "{}",
+        posted[0].summary
+    );
 }

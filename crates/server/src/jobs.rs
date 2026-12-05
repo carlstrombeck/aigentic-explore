@@ -18,6 +18,7 @@ use aigentic_runtime::aigentic_log::{
     TurnEndedPayload, decision_records,
 };
 use aigentic_runtime::{INTERRUPTED, JobSpec, Mode};
+use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
 use ulid::Ulid;
 
@@ -70,25 +71,78 @@ async fn run(
         .root_of_thread(front)
         .ok_or(ThreadError::NoThread(front))?;
     let child = threads.create_job(front, &project, &root, approved.by.clone())?;
+    let working = threads.runs().working();
+    let driven = Driven::queued(working.clone(), child);
+    // The table never closes its semaphore, so the wait ends only with a
+    // permit, held until this job's return is posted.
+    let _slot = threads
+        .job_slots()
+        .acquire_owned()
+        .await
+        .expect("the job slots are never closed");
+    driven.running();
     // Past the masthead, a failure is the front's to hear: the person
     // approved this job and is waiting on its return.
-    let result = run_job(threads, front, child, approved).await;
+    let result = match refusal(threads, front, child) {
+        Ok(Some(Refusal::Returned)) => Ok(()),
+        Ok(Some(Refusal::Budget(payload))) => post_return(threads, front, child, payload).await,
+        Ok(None) => run_job(threads, front, child, approved, working).await,
+        Err(e) => Err(e),
+    };
     if let Err(e) = &result {
         report_failure(threads, front, child, e).await;
     }
     result
 }
 
-/// Everything after the job's masthead: open both threads, seed the job,
-/// wait for its end and post its return.
+/// Why a job that now holds a slot must not run.
+enum Refusal {
+    /// The front already holds its return: another daemon posted one
+    /// while this one waited, so running it would answer twice.
+    Returned,
+    /// Today's spend has reached `[portfolio] daily_budget_usd`; the
+    /// return to post says so.
+    Budget(JobFinishedPayload),
+}
+
+/// The check a queued job passes once it holds a slot, read from the logs
+/// at that moment rather than when it was approved.
+fn refusal(
+    threads: &ThreadTable,
+    front: Ulid,
+    child: Ulid,
+) -> Result<Option<Refusal>, ThreadError> {
+    if returned(&threads.events_from(front, 0)?, child) {
+        return Ok(Some(Refusal::Returned));
+    }
+    let Some(limit) = threads.daily_budget() else {
+        return Ok(None);
+    };
+    let spent = threads.spent_on(OffsetDateTime::now_utc().date());
+    if spent < limit {
+        return Ok(None);
+    }
+    Ok(Some(Refusal::Budget(JobFinishedPayload {
+        job_thread: child,
+        outcome: JobOutcome::Stopped,
+        summary: format!(
+            "The job never started: today's spend is ${spent:.2}, at or over the daily budget \
+             of ${limit:.2} ([portfolio] daily_budget_usd). Propose it again tomorrow, or \
+             raise the budget."
+        ),
+        cost_usd: 0.0,
+    })))
+}
+
+/// Everything after the job's slot is held: open both threads, seed the
+/// job, wait for its end and post its return.
 async fn run_job(
     threads: &Arc<ThreadTable>,
     front: Ulid,
     child: Ulid,
     approved: Approved,
+    working: Working,
 ) -> Result<(), ThreadError> {
-    let working = threads.runs().working();
-    let _driven = Driven::new(working.clone(), child);
     let spec = JobSpec {
         front,
         read_only: approved.read_only,
@@ -142,6 +196,19 @@ async fn report_failure(threads: &Arc<ThreadTable>, front: Ulid, child: Ulid, er
         ),
         cost_usd: 0.0,
     };
+    if let Err(e) = post_return(threads, front, child, payload).await {
+        eprintln!("warn  job {child}: its failure was not posted on {front}: {e}");
+    }
+}
+
+/// Post `payload` as `child`'s return on `front`, opening the front for
+/// the post when nothing holds it open.
+async fn post_return(
+    threads: &Arc<ThreadTable>,
+    front: Ulid,
+    child: Ulid,
+    payload: JobFinishedPayload,
+) -> Result<(), ThreadError> {
     let opened = match threads.mailbox(front) {
         Some(mailbox) => Some(mailbox),
         None => threads.open(front).await.ok().map(|(mailbox, _)| {
@@ -153,8 +220,11 @@ async fn report_failure(threads: &Arc<ThreadTable>, front: Ulid, child: Ulid, er
         Some(mailbox) => send(&mailbox, |reply| Mail::JobFinished { payload, reply }).await,
         None => None,
     };
-    if posted != Some(Response::Ok) {
-        eprintln!("warn  job {child}: its failure was not posted on {front}: {posted:?}");
+    match posted {
+        Some(Response::Ok) => Ok(()),
+        other => Err(ThreadError::Refused(format!(
+            "job {child}'s return was not posted: {other:?}"
+        ))),
     }
 }
 
@@ -208,7 +278,8 @@ pub async fn post_unreturned(threads: Arc<ThreadTable>) {
         let Ok(events) = threads.events_from(child, 0) else {
             continue;
         };
-        if !ended(&events) {
+        let never = never_started(&events);
+        if !never && !ended(&events) {
             continue;
         }
         let Ok(front_events) = threads.events_from(front, 0) else {
@@ -217,7 +288,18 @@ pub async fn post_unreturned(threads: Arc<ThreadTable>) {
         if returned(&front_events, child) {
             continue;
         }
-        let payload = job_return(child, &events, None);
+        let payload = if never {
+            JobFinishedPayload {
+                job_thread: child,
+                outcome: JobOutcome::Stopped,
+                summary: "The job never started: the daemon stopped while it waited for a \
+                          slot. Propose it again to run it."
+                    .to_owned(),
+                cost_usd: 0.0,
+            }
+        } else {
+            job_return(child, &events, None)
+        };
         let Ok((front_box, _)) = threads.open(front).await else {
             continue;
         };
@@ -227,6 +309,30 @@ pub async fn post_unreturned(threads: Arc<ThreadTable>) {
             eprintln!("warn  job {child}: its return was not posted at start-up: {posted:?}");
         }
     }
+}
+
+/// Whether a job's log holds no message: its thread was made but it was
+/// never seeded, because it was still waiting for a slot or was refused
+/// one. A driver that later takes a slot for it finds its return posted
+/// and does not run it.
+pub fn never_started(events: &[Event]) -> bool {
+    !events.iter().any(|e| e.kind == EventKind::UserMessage)
+}
+
+/// What `events` spent on `day` (UTC): the prices the runtime stamped on
+/// model calls whose replies were written that day.
+pub fn spent_on(events: &[Event], day: time::Date) -> f64 {
+    events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::AssistantMessage
+                && event.created_at.to_offset(time::UtcOffset::UTC).date() == day
+        })
+        .filter_map(|event| {
+            serde_json::from_value::<AssistantMessagePayload>(event.payload.clone()).ok()
+        })
+        .filter_map(|payload| payload.usage.and_then(|usage| usage.cost_usd))
+        .sum()
 }
 
 /// Whether a job's log shows no turn open: it holds a message and the
@@ -275,9 +381,17 @@ struct Driven {
 }
 
 impl Driven {
-    fn new(working: Working, job: Ulid) -> Self {
-        working.register(job);
+    /// Join the listing as queued: the job holds no slot yet, so it is
+    /// listed but not counted as working.
+    fn queued(working: Working, job: Ulid) -> Self {
+        working.register_as(job, JobState::Queued);
         Self { working, job }
+    }
+
+    /// The job holds a slot now.
+    fn running(&self) {
+        self.working.note_state(self.job, Some(JobState::Running));
+        self.working.recount();
     }
 }
 
@@ -309,6 +423,14 @@ pub fn job_facts(
     let cost = Some(cost_of(events));
     if let Some(state) = driven {
         return (state, cost);
+    }
+    if never_started(events) {
+        return (
+            Some(JobState::Stopped {
+                reason: "it never started".into(),
+            }),
+            cost,
+        );
     }
     if !ended(events) {
         return (
@@ -640,6 +762,69 @@ mod tests {
         let cut = one_screen(&one_line);
         let (kept, _) = cut.split_once("\n\n").unwrap();
         assert_eq!(kept.chars().count(), JOB_SUMMARY_CHARS);
+    }
+
+    /// Spend counts against the UTC day its reply was written on, and an
+    /// unpriced reply counts as nothing.
+    #[test]
+    fn spend_counts_against_the_day_its_reply_was_written() {
+        let priced = |cost: Option<f64>, at: &str| {
+            let mut usage = serde_json::json!({"input_tokens": 1, "output_tokens": 1});
+            if let Some(cost) = cost {
+                usage["cost_usd"] = serde_json::json!(cost);
+            }
+            Event {
+                id: Ulid::nil(),
+                seq: 0,
+                thread_id: Ulid::nil(),
+                created_at: OffsetDateTime::parse(
+                    at,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap(),
+                kind: EventKind::AssistantMessage,
+                author: Author::System,
+                payload: serde_json::json!({"blocks": [], "usage": usage}),
+                parent_event: None,
+            }
+        };
+        let events = [
+            priced(Some(0.25), "2026-12-04T23:59:59Z"),
+            priced(Some(0.5), "2026-12-05T00:00:00Z"),
+            priced(Some(1.0), "2026-12-05T01:00:00+02:00"),
+            priced(None, "2026-12-05T12:00:00Z"),
+        ];
+        let day = time::macros::date!(2026 - 12 - 05);
+        assert_eq!(spent_on(&events, day), 0.5, "01:00+02:00 is the 4th in UTC");
+        assert_eq!(spent_on(&events, day.previous_day().unwrap()), 1.25);
+    }
+
+    /// A job thread with no message never started: `/jobs` says so when
+    /// no driver holds it, and the driver's own state wins while one does.
+    #[test]
+    fn a_job_that_never_started_reads_as_such_on_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = ThreadLog::open(dir.path(), Ulid::generate()).unwrap();
+        log.append(NewEvent {
+            kind: EventKind::ThreadStarted,
+            author: Author::System,
+            payload: serde_json::json!({}),
+            parent_event: None,
+        })
+        .unwrap();
+        let events = log.read_all().unwrap();
+        assert!(never_started(&events));
+        assert_eq!(
+            job_facts(&events, None).0,
+            Some(JobState::Stopped {
+                reason: "it never started".into()
+            })
+        );
+        assert_eq!(
+            job_facts(&events, Some(Some(JobState::Queued))).0,
+            Some(JobState::Queued)
+        );
+        assert!(!never_started(&job_log(dir.path(), Vec::new())));
     }
 
     /// A job's log: the brief, then each `(kind, payload)` in order.

@@ -80,6 +80,43 @@ different `root` with no new seam.
 Each slice ends with something used daily before the next starts, as the
 PRD's build order asks.
 
+### The order (revised 2026-12-05)
+
+The fork now builds the lead-and-workers pattern first: the front
+thread hands parts of one task to several jobs at once and merges what
+they return. That is the same machinery cross-project work needs, so the
+slices below are reordered rather than replaced:
+
+1. **Step 0, skills and MCP servers (no code).** `docs/fan-out.md`.
+2. **Slice 4, limits.** Fan-out multiplies spend, so the cap and the
+   daily budget come first. Default `max_jobs` is 4.
+3. **Fan-out and gather, read-only.** New slice, below.
+4. **Slice 3, a worktree per writing job.** Fan-out then accepts
+   writing jobs, and each branch is a merge decision at gather time.
+5. Slices 2, 5, 6 and 7, then 8, as written.
+
+Slice 1 no longer gates code. Using fan-out on real research tasks takes
+its place as the source of evidence, and its notes format
+(`docs/routine/`) stays available.
+
+### Fan-out and gather (read-only)
+
+- `start_jobs(jobs: [{task, brief}])`, with 2 to `max_jobs` entries, all
+  read-only. Like `start_job`, it must be the only call in its reply.
+  It is one `job` decision proposal, and one answer approves or
+  refuses the whole batch.
+- Each job's `thread_started` carries the batch's id in a new optional
+  field, so logs without the field still replay.
+- When the last job of a batch returns, the server appends
+  `batch_returned` to the front thread with every job's outcome and
+  summary. It then starts one front-thread turn that merges them into
+  one answer and names any job that failed. The front thread reads the
+  summaries, never the jobs' threads.
+- On start, a batch whose jobs have all returned but which has no
+  `batch_returned` gets one, exactly once.
+- `/jobs` groups a batch's jobs, and the status line counts how many of
+  a batch are back.
+
 ### Slice 1: run the orchestrator by hand (no code)
 
 The PRD says to run the orchestrator role by hand before automating it.
@@ -134,15 +171,30 @@ from these notes, not from this plan's guesses.
 
 ### Slice 4: slots, the queue and the daily budget
 
-- `[portfolio] max_jobs` (default 3) in the global config caps the
-  number of jobs running at once across every project. Builds count as
-  jobs.
-- An approved job beyond the cap is queued (`job_queued`) and starts
-  oldest first when a slot frees (`job_dequeued`).
-- `[portfolio] daily_budget_usd` caps the spend across all projects,
-  counted by `aigentic stats` from the logs. Reaching it stops new jobs
-  from starting and asks before a running job takes its next turn.
-  Spending past a budget never leaves *ask* (ADR 0002 point 4).
+Built:
+
+- `[portfolio] max_jobs` (default 4) in `config.toml` caps the number of
+  jobs running at once across every project the daemon serves.
+- An approved job's thread is made at once. Past the cap it waits for a
+  slot, oldest first, listed as `queued` on `/jobs` and not counted as
+  working. It is seeded only once it holds a slot.
+- No event marks the queue. A queued job is a job thread with no
+  message. A daemon that stops while one waits leaves exactly that, and
+  at start-up the job gets a return saying it never started. A driver
+  that takes a slot for a job whose return is already posted does not
+  run it.
+- `[portfolio] daily_budget_usd` is checked when a job takes its slot,
+  against what every thread's log spent that UTC day. At or over it, the
+  job is not seeded, and its return says why and costs nothing.
+
+Not built yet:
+
+- Builds don't take a slot. They keep their own limit of one run per
+  issue.
+- A running job is not asked about the budget before its next turn. The
+  budget gates starts only.
+- Starting past the budget has no prompt. The config is read when the
+  daemon starts, so raising the budget means a restart.
 
 ### Slice 5: one view
 
@@ -156,8 +208,9 @@ from these notes, not from this plan's guesses.
 
 ### Slice 6: resume
 
-- On start, the daemon replays `job_queued`, `job_dequeued`,
-  `job_finished` and the `merge` proposals, re-registers worktrees it
+- On start, the daemon replays `job_finished` and the `merge`
+  proposals (a job left queued is already returned as never started, by
+  slice 4), re-registers worktrees it
   finds in the log, and restarts unfinished jobs the way layer 2
   restarts an unfinished run.
 - A worktree on disk that no log names is reported by `doctor` and
@@ -214,13 +267,12 @@ not start one without the slot, budget and approval rules above.
 
 Added, never changed, per `AGENTS.md`:
 
-- `job_queued`: in the front thread. The approved job's proposal event,
-  its project and its position. Written before the wait.
-- `job_dequeued`: in the front thread. The queued job now has a slot and
-  a thread id.
 - `worktree_added` / `worktree_removed`: in the job's thread. The path,
   branch and base commit, so resume and `doctor` know every worktree the
   harness made.
+- `batch_returned`: in the front thread, once every job of a batch has
+  returned. The batch id and each job's thread, outcome and summary.
+  Written before the merge turn starts, so a replay never merges twice.
 - `merged`: in the front thread, after the `merge` decision's answer.
   The branch, the merge commit and the project branch before and after.
 - `budget_warned` already exists (layer 2). The portfolio budget reuses
