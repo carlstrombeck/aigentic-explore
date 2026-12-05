@@ -396,6 +396,7 @@ fn append_started(log: &mut ThreadLog, project: Option<&str>, root: &Path, by: &
             step: None,
             front,
             job: false,
+            batch: None,
         })
         .unwrap(),
         parent_event: None,
@@ -442,6 +443,7 @@ fn append_child_started(
             step: Some(step.to_owned()),
             front: false,
             job: false,
+            batch: None,
         })
         .unwrap(),
         parent_event: None,

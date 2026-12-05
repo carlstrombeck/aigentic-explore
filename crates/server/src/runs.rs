@@ -474,6 +474,7 @@ impl RunnerHost for ServerHost {
                 // A step's child is never a front thread (issue #84).
                 front: false,
                 job: false,
+                batch: None,
             })
             .expect("thread_started serialises"),
             parent_event: None,

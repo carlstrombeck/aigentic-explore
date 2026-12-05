@@ -16,12 +16,12 @@ use aigentic_api::client::Client;
 use aigentic_api::{Notice, ReportKind, Request, Response, SwitchReply, ThreadInfo, ThreadState};
 use aigentic_runtime::aigentic_core::{Author, ContentBlock, Event, EventKind, ToolCall};
 use aigentic_runtime::aigentic_log::{
-    AssistantMessagePayload, CheckpointAnsweredPayload, CheckpointAskedPayload, CompactedPayload,
-    CompactionStrategy, DecisionAnswer, DecisionAnsweredPayload, DecisionKind,
-    DecisionProposedPayload, DecisionScope, InterruptedPayload, JobFinishedPayload,
-    MemoryExtractedPayload, MemoryHome, MemoryRememberedPayload, PermissionDecidedPayload,
-    PolicyRecord, RunFinishedPayload, SkillLoadedPayload, ToolResultPayload, TurnEndedPayload,
-    Usage, UserMessagePayload,
+    AssistantMessagePayload, BatchReturnedPayload, CheckpointAnsweredPayload,
+    CheckpointAskedPayload, CompactedPayload, CompactionStrategy, DecisionAnswer,
+    DecisionAnsweredPayload, DecisionKind, DecisionProposedPayload, DecisionScope,
+    InterruptedPayload, JobFinishedPayload, MemoryExtractedPayload, MemoryHome,
+    MemoryRememberedPayload, PermissionDecidedPayload, PolicyRecord, RunFinishedPayload,
+    SkillLoadedPayload, ToolResultPayload, TurnEndedPayload, Usage, UserMessagePayload,
 };
 use aigentic_runtime::harness_tools::{TaskState, open_checklist};
 use aigentic_runtime::{ASKED_HUMAN, INTERRUPTED, LENGTH_STOP, NOT_RUN_OVER_LIMIT, NOT_RUN_SOLO};
@@ -3635,10 +3635,11 @@ impl ClientRepl {
             | EventKind::DecisionAnswered
             | EventKind::JobFinished
             | EventKind::BriefRefreshed
-            | EventKind::ReplyNudged => {
-                // The sweep, decision, finished-job, brief-refresh and
-                // nudge lines: what the harness did on its own. Developer
-                // view only.
+            | EventKind::ReplyNudged
+            | EventKind::BatchReturned => {
+                // The sweep, decision, finished-job, brief-refresh, nudge
+                // and batch lines: what the harness did on its own.
+                // Developer view only.
                 if let Some(line) = system_line(event) {
                     self.flush_partial(out);
                     system_cell(out, line);
@@ -3782,6 +3783,9 @@ fn system_line(event: &Event) -> Option<String> {
         }),
         EventKind::JobFinished => payload(event, |p: JobFinishedPayload| {
             aigentic_runtime::aigentic_log::job_marker(&p.job_thread, p.outcome, p.cost_usd)
+        }),
+        EventKind::BatchReturned => payload(event, |p: BatchReturnedPayload| {
+            format!("all {} jobs of the batch returned; merging", p.jobs.len())
         }),
         _ => None,
     }
@@ -13735,6 +13739,7 @@ mod tests {
                         call_id: None,
                         job: None,
                         stage: Default::default(),
+                        jobs: Vec::new(),
                     })
                     .unwrap(),
                     Some("proposed project: switch to site — it is the front"),

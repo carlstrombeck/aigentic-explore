@@ -470,8 +470,34 @@ impl Shared {
                         brief: brief.to_owned(),
                         read_only,
                         mode,
+                        batch: None,
                     };
                     tokio::spawn(crate::jobs::start(table, self.thread, approved));
+                }
+            }
+            Signal::JobsApproved {
+                batch,
+                jobs,
+                by,
+                mode,
+            } => {
+                let table = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .upgrade();
+                if let Some(table) = table {
+                    for job in jobs {
+                        let approved = crate::jobs::Approved {
+                            by: by.clone(),
+                            task: job.task.clone(),
+                            brief: job.brief.clone(),
+                            read_only: job.read_only,
+                            mode,
+                            batch: Some(batch),
+                        };
+                        tokio::spawn(crate::jobs::start(table.clone(), self.thread, approved));
+                    }
                 }
             }
             // A wait is not work: a person may take minutes, and the
@@ -559,6 +585,8 @@ pub struct ThreadActor {
     /// its call id, the `decision_proposed` event, and the project it
     /// offers. `None` when nothing is waiting.
     idle_switch: Option<IdleSwitch>,
+    /// A `batch_returned` was appended and its merge turn has not run yet.
+    merge_due: bool,
 }
 
 /// An idle start-up switch proposal and the answer `AnswerSwitch` must
@@ -618,6 +646,7 @@ impl ThreadActor {
             rx,
             pending_compact: None,
             idle_switch: None,
+            merge_due: false,
         };
         actor.resume(torn)?;
         Ok((actor, tx))
@@ -679,12 +708,57 @@ impl ThreadActor {
             serde_json::to_value(payload).expect("job_finished serialises"),
             &mut |s| shared.observe(s, &sys),
         );
+        let ok = written.is_ok();
         let _ = reply.send(match written {
             Ok(_) => Response::Ok,
             Err(e) => Response::Error {
                 message: e.to_string(),
             },
         });
+        if ok {
+            self.gather();
+        }
+    }
+
+    /// Append a `batch_returned` for every batch whose last job has now
+    /// returned, and mark its merge turn due. This actor is the front's one
+    /// writer, so two returns landing together still gather a batch once.
+    fn gather(&mut self) {
+        let table = self
+            .shared
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade();
+        let Some(table) = table else {
+            return;
+        };
+        let due = {
+            let events = self.shared.events.lock().unwrap_or_else(|e| e.into_inner());
+            crate::jobs::ungathered(&events, |job| table.batch_of(job))
+        };
+        for payload in due {
+            let shared = self.shared.clone();
+            let sys = Author::System;
+            let written = self.runtime.append_note(
+                EventKind::BatchReturned,
+                Author::System,
+                serde_json::to_value(&payload).expect("batch_returned serialises"),
+                &mut |s| shared.observe(s, &sys),
+            );
+            match written {
+                Ok(_) => self.merge_due = true,
+                Err(e) => eprintln!(
+                    "warn  batch {} on {}: not gathered: {e}",
+                    payload.batch, self.shared.thread
+                ),
+            }
+        }
+    }
+
+    /// The merge turn a gathered batch is owed, taken once.
+    fn take_merge(&mut self) -> Option<Start> {
+        std::mem::take(&mut self.merge_due).then_some(Start::Continue(Author::System))
     }
 
     /// Phase 2's resume: repair events are appended (and mirrored) and,
@@ -726,9 +800,12 @@ impl ThreadActor {
 
     /// The loop. Ends when every mailbox is dropped.
     pub async fn run(mut self) {
+        // A batch whose returns all landed before a stop, with no gather
+        // written, is gathered now; its merge turn joins the resume below.
+        self.gather();
         // A resume that left work: continue it first.
         let queued = *self.shared.queued.lock().unwrap_or_else(|e| e.into_inner());
-        if queued > 0 {
+        if queued > 0 || std::mem::take(&mut self.merge_due) {
             *self.shared.queued.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             self.turn(Start::Continue(Author::System)).await;
         }
@@ -986,7 +1063,7 @@ impl ThreadActor {
             }
             Mail::JobFinished { payload, reply } => {
                 self.write_job_note(payload, reply);
-                None
+                self.take_merge()
             }
             Mail::JobNotice {
                 job,
@@ -1262,6 +1339,9 @@ impl ThreadActor {
             // At every turn boundary, not only when the queue empties: a
             // front that keeps working would otherwise never see a return.
             self.write_queued_job_notes();
+            if next.is_none() {
+                next = self.take_merge();
+            }
         }
         *self
             .shared

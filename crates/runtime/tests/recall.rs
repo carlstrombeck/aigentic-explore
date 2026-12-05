@@ -105,6 +105,7 @@ fn started(project: Option<&str>) -> NewEvent {
         step: None,
         front: false,
         job: false,
+        batch: None,
     };
     event(
         EventKind::ThreadStarted,

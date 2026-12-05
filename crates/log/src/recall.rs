@@ -381,6 +381,7 @@ mod tests {
             step: None,
             front: false,
             job: false,
+            batch: None,
         };
         ev(
             seq,

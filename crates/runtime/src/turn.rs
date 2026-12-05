@@ -18,8 +18,8 @@ use aigentic_log::{Invoker, NewEvent, PolicyRecord};
 use crate::decisions::{CancelToken, Inbox, Queued};
 use crate::harness_tools::{
     ASK_HUMAN, FINISH_STEP, HARNESS_CLASS, NOT_RUN_JOB_SIBLING, NOT_RUN_JOB_SOLO, NOT_RUN_LENGTH,
-    NOT_RUN_OVER_LIMIT, NOT_RUN_SIBLING, NOT_RUN_SOLO, READ_BRIEF, START_JOB, SUGGEST_PROJECT,
-    harness_specs_with, is_harness_tool, stale_tasks_reminder, start_job_spec,
+    NOT_RUN_OVER_LIMIT, NOT_RUN_SIBLING, NOT_RUN_SOLO, READ_BRIEF, START_JOB, START_JOBS,
+    SUGGEST_PROJECT, harness_specs_with, is_harness_tool, stale_tasks_reminder, start_job_spec,
 };
 use crate::runtime::{
     ASKED_HUMAN, EMPTY_REPLY, EMPTY_REPLY_NUDGE, INTERRUPTED, LENGTH_STOP, MAX_TOKENS_STOP,
@@ -624,7 +624,8 @@ impl Runtime {
                     .await?;
                 answered |= (call.name == ASK_HUMAN
                     || call.name == SUGGEST_PROJECT
-                    || call.name == START_JOB)
+                    || call.name == START_JOB
+                    || call.name == START_JOBS)
                     && !result.is_error;
                 reported |= call.name == FINISH_STEP && !result.is_error;
                 let payload = serde_json::to_value(ToolResultPayload::new(result, record))
@@ -638,7 +639,8 @@ impl Runtime {
                     Some(assistant.id),
                     observe,
                 )?;
-                if call.name == SUGGEST_PROJECT || call.name == START_JOB {
+                if call.name == SUGGEST_PROJECT || call.name == START_JOB || call.name == START_JOBS
+                {
                     // A proposal stands alone (issue #7): a call after it
                     // in the same batch was written before the person had
                     // answered, and nothing may run in a project they have
@@ -647,7 +649,7 @@ impl Runtime {
                     // the interrupt path writes its own. Calls before it
                     // have already run; the instructions say to call it
                     // first.
-                    let (not_run, rule) = if call.name == START_JOB {
+                    let (not_run, rule) = if call.name == START_JOB || call.name == START_JOBS {
                         (NOT_RUN_JOB_SIBLING, NOT_RUN_JOB_SOLO)
                     } else {
                         (NOT_RUN_SIBLING, NOT_RUN_SOLO)
@@ -876,6 +878,7 @@ impl Runtime {
                     if call.name == ASK_HUMAN
                         || call.name == SUGGEST_PROJECT
                         || call.name == START_JOB
+                        || call.name == START_JOBS
                     {
                         *waited += started.elapsed();
                         *wall_waited += started_wall.elapsed().unwrap_or_default();
@@ -930,6 +933,7 @@ impl Runtime {
         // and a job cannot start a job.
         if self.step.is_none() && self.job.is_none() {
             specs.push(start_job_spec());
+            specs.push(crate::harness_tools::start_jobs_spec());
             // A thread with a job to ask about is offered the way to ask;
             // one that never started a job keeps the list it had.
             if self.has_approved_job() {

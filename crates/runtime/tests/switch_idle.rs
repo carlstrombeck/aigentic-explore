@@ -320,6 +320,7 @@ fn append_proposal(log: &mut ThreadLog, call_id: &str, target: &str) -> Ulid {
             call_id: Some(call_id.to_owned()),
             job: None,
             stage: DecisionStage::Ask,
+            jobs: Vec::new(),
         })
         .unwrap(),
     )

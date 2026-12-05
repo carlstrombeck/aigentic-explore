@@ -300,9 +300,13 @@ fn call_reply(id: &str, msg: &str) -> Vec<ProviderEvent> {
     ]
 }
 
-/// What an ordinary thread's `start_job` spec adds to every request.
+/// What an ordinary thread's `start_job` and `start_jobs` specs add to
+/// every request.
 fn start_job_overhead() -> u64 {
-    aigentic_runtime::schemas_tokens(&[aigentic_runtime::harness_tools::start_job_spec()])
+    aigentic_runtime::schemas_tokens(&[
+        aigentic_runtime::harness_tools::start_job_spec(),
+        aigentic_runtime::harness_tools::start_jobs_spec(),
+    ])
 }
 
 /// Runs one scripted turn against the echo tool: the double reports

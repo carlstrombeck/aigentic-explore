@@ -14,8 +14,8 @@ use std::time::Duration;
 use aigentic_api::{JobState, Notice, Response, ThreadState};
 use aigentic_runtime::aigentic_core::{Author, ContentBlock, Event, EventKind, ProviderError};
 use aigentic_runtime::aigentic_log::{
-    AssistantMessagePayload, DecisionAnswer, DecisionKind, JobFinishedPayload, JobOutcome,
-    TurnEndedPayload, decision_records,
+    AssistantMessagePayload, BatchReturnedPayload, DecisionAnswer, DecisionKind,
+    JobFinishedPayload, JobOutcome, TurnEndedPayload, decision_records,
 };
 use aigentic_runtime::{INTERRUPTED, JobSpec, Mode};
 use time::OffsetDateTime;
@@ -47,6 +47,9 @@ pub struct Approved {
     pub read_only: bool,
     /// The front thread's mode at the moment of the answer.
     pub mode: Mode,
+    /// The `start_jobs` batch this job is one of: the batch proposal's
+    /// event id. `None` for a job started alone.
+    pub batch: Option<Ulid>,
 }
 
 /// Run an approved job to its end and post its return on `front`. A job
@@ -70,7 +73,8 @@ async fn run(
     let root = threads
         .root_of_thread(front)
         .ok_or(ThreadError::NoThread(front))?;
-    let child = threads.create_job(front, &project, &root, approved.by.clone())?;
+    let child =
+        threads.create_job_in(front, &project, &root, approved.by.clone(), approved.batch)?;
     let working = threads.runs().working();
     let driven = Driven::queued(working.clone(), child);
     // The table never closes its semaphore, so the wait ends only with a
@@ -148,7 +152,12 @@ async fn run_job(
         read_only: approved.read_only,
         mode: approved.mode,
     };
-    let number = job_number(&threads.events_from(front, 0)?);
+    // A batch's jobs are made at once, so each takes its thread's place
+    // among the front's jobs, the order `inspect_job` numbers them in.
+    let number = match approved.batch {
+        Some(_) => threads.job_number_of(child, front) as u32,
+        None => job_number(&threads.events_from(front, 0)?),
+    };
     let (front_box, _) = threads.open(front).await?;
     let (mailbox, _) = match threads.open_job(child, spec).await {
         Ok(opened) => opened,
@@ -369,7 +378,56 @@ pub fn job_number(front_events: &[Event]) -> u32 {
                 .as_ref()
                 .is_some_and(|a| a.answer == DecisionAnswer::Yes)
         })
-        .count() as u32
+        .map(|r| r.jobs.len().max(1) as u32)
+        .sum()
+}
+
+/// The batches on `front_events` whose every job has returned and which
+/// hold no `batch_returned` yet: what the front's actor appends next.
+/// `batch_of` names the batch a returned job belongs to, from its masthead.
+pub fn ungathered(
+    front_events: &[Event],
+    batch_of: impl Fn(Ulid) -> Option<Ulid>,
+) -> Vec<BatchReturnedPayload> {
+    let gathered: std::collections::HashSet<Ulid> = front_events
+        .iter()
+        .filter(|e| e.kind == EventKind::BatchReturned)
+        .filter_map(|e| serde_json::from_value::<BatchReturnedPayload>(e.payload.clone()).ok())
+        .map(|p| p.batch)
+        .collect();
+    let returned: Vec<Ulid> = front_events
+        .iter()
+        .filter(|e| e.kind == EventKind::JobFinished)
+        .filter_map(|e| serde_json::from_value::<JobFinishedPayload>(e.payload.clone()).ok())
+        .map(|p| p.job_thread)
+        .collect();
+    let batches: Vec<(Ulid, usize)> = decision_records(front_events)
+        .records
+        .iter()
+        .filter(|r| r.kind == DecisionKind::Job && !r.jobs.is_empty())
+        .filter(|r| {
+            r.answer
+                .as_ref()
+                .is_some_and(|a| a.answer == DecisionAnswer::Yes)
+        })
+        .filter(|r| !gathered.contains(&r.id))
+        .map(|r| (r.id, r.jobs.len()))
+        .collect();
+    if batches.is_empty() {
+        return Vec::new();
+    }
+    let of: Vec<(Ulid, Option<Ulid>)> = returned.iter().map(|c| (*c, batch_of(*c))).collect();
+    batches
+        .into_iter()
+        .filter_map(|(batch, size)| {
+            let jobs: Vec<Ulid> = of
+                .iter()
+                .filter(|(_, b)| *b == Some(batch))
+                .map(|(c, _)| *c)
+                .collect();
+            (jobs.len() >= size).then_some(BatchReturnedPayload { batch, jobs })
+        })
+        .collect()
 }
 
 /// A driven job's place in the working count, held for as long as its
@@ -710,8 +768,8 @@ fn one_screen(text: &str) -> String {
 mod tests {
     use super::*;
     use aigentic_runtime::aigentic_log::{
-        DecisionAnsweredPayload, DecisionProposedPayload, DecisionStage, NewEvent, ThreadLog,
-        project_body,
+        DecisionAnsweredPayload, DecisionProposedPayload, DecisionStage, JobProposed, NewEvent,
+        ThreadLog, project_body,
     };
 
     /// A job stopped before any priced call costs nothing, and the front
@@ -1026,6 +1084,7 @@ mod tests {
                     call_id: None,
                     job: None,
                     stage: DecisionStage::Ask,
+                    jobs: Vec::new(),
                 })
                 .unwrap(),
                 parent_event: None,
@@ -1043,6 +1102,122 @@ mod tests {
             parent_event: Some(proposed.id),
         })
         .unwrap();
+    }
+
+    /// A batch proposal of `size` read-only jobs, answered with `answer`;
+    /// its proposal's id, which is the batch's.
+    fn decide_batch(log: &mut ThreadLog, size: usize, answer: DecisionAnswer) -> Ulid {
+        let job = JobProposed {
+            task: "a part".into(),
+            brief: "read it".into(),
+            read_only: true,
+        };
+        let proposed = log
+            .append(NewEvent {
+                kind: EventKind::DecisionProposed,
+                author: Author::System,
+                payload: serde_json::to_value(DecisionProposedPayload {
+                    kind: DecisionKind::Job,
+                    proposal: "start jobs".into(),
+                    target: None,
+                    reason: "a reason".into(),
+                    call_id: None,
+                    job: None,
+                    jobs: vec![job; size],
+                    stage: DecisionStage::Ask,
+                })
+                .unwrap(),
+                parent_event: None,
+            })
+            .unwrap();
+        log.append(NewEvent {
+            kind: EventKind::DecisionAnswered,
+            author: Author::System,
+            payload: serde_json::to_value(DecisionAnsweredPayload {
+                answer,
+                correction: None,
+                note: None,
+            })
+            .unwrap(),
+            parent_event: Some(proposed.id),
+        })
+        .unwrap();
+        proposed.id
+    }
+
+    fn note(log: &mut ThreadLog, kind: EventKind, payload: serde_json::Value) {
+        log.append(NewEvent {
+            kind,
+            author: Author::System,
+            payload,
+            parent_event: None,
+        })
+        .unwrap();
+    }
+
+    fn returned_job(log: &mut ThreadLog, child: Ulid) {
+        let payload = JobFinishedPayload {
+            job_thread: child,
+            outcome: JobOutcome::Finished,
+            summary: "done".into(),
+            cost_usd: 0.0,
+        };
+        note(
+            log,
+            EventKind::JobFinished,
+            serde_json::to_value(payload).unwrap(),
+        );
+    }
+
+    /// A batch is gathered only once every one of its jobs has returned,
+    /// whatever else returned meanwhile, and never twice; a declined batch
+    /// is never gathered.
+    #[test]
+    fn a_batch_is_gathered_once_its_last_job_returns_and_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = ThreadLog::open(dir.path(), Ulid::generate()).unwrap();
+        let batch = decide_batch(&mut log, 2, DecisionAnswer::Yes);
+        let declined = decide_batch(&mut log, 2, DecisionAnswer::No);
+        let (a, b, alone) = (Ulid::generate(), Ulid::generate(), Ulid::generate());
+        let batch_of = |child: Ulid| (child == a || child == b).then_some(batch);
+
+        returned_job(&mut log, a);
+        returned_job(&mut log, alone);
+        assert!(ungathered(&log.read_all().unwrap(), batch_of).is_empty());
+
+        returned_job(&mut log, b);
+        let due = ungathered(&log.read_all().unwrap(), batch_of);
+        assert_eq!(
+            due,
+            vec![BatchReturnedPayload {
+                batch,
+                jobs: vec![a, b]
+            }]
+        );
+        assert!(due.iter().all(|p| p.batch != declined));
+
+        note(
+            &mut log,
+            EventKind::BatchReturned,
+            serde_json::to_value(&due[0]).unwrap(),
+        );
+        assert!(
+            ungathered(&log.read_all().unwrap(), batch_of).is_empty(),
+            "a gathered batch is not gathered again"
+        );
+    }
+
+    /// An approved batch uses one number per job, so a job started alone
+    /// after a batch of three is the fourth, as `inspect_job` counts them.
+    #[test]
+    fn a_batch_uses_one_job_number_per_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = ThreadLog::open(dir.path(), Ulid::generate()).unwrap();
+        decide_batch(&mut log, 3, DecisionAnswer::Yes);
+        assert_eq!(job_number(&log.read_all().unwrap()), 3);
+        decide_batch(&mut log, 2, DecisionAnswer::No);
+        decide(&mut log, DecisionKind::Job, DecisionAnswer::Yes);
+        assert_eq!(job_number(&log.read_all().unwrap()), 4);
     }
 
     /// A job's number counts only the jobs a person said yes to, so a

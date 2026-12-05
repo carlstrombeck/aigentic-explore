@@ -376,6 +376,7 @@ mod tests {
                 step: None,
                 front: false,
                 job: false,
+                batch: None,
             })
             .unwrap(),
             parent_event: None,

@@ -170,6 +170,12 @@ pub enum EventKind {
     /// the payload holds the note the model is shown, projected as a
     /// user-role message where it stands. A turn gets at most one.
     ReplyNudged,
+    /// Every job of one `start_jobs` batch has returned. Author `system`;
+    /// appended to the front thread, once, after the batch's last
+    /// `job_finished`. The payload names the batch (its proposal's event
+    /// id) and its job threads. Projected as the instruction to merge the
+    /// returns above into one answer, and a front turn starts on it.
+    BatchReturned,
 }
 
 /// One line of a thread's append-only log. The log is the source of truth;
@@ -431,6 +437,17 @@ mod tests {
                 "usage": {"input_tokens": 10, "output_tokens": 2},
             }),
         ));
+        // A batch's gather sits after every kind the wire-shape test reads
+        // by position.
+        events.push(event(
+            29,
+            EventKind::BatchReturned,
+            Author::System,
+            json!({
+                "batch": child().to_string(),
+                "jobs": [child().to_string()],
+            }),
+        ));
         events
     }
 
@@ -582,6 +599,28 @@ mod tests {
                 "summary": "one screen",
                 "cost_usd": 0.42,
             }),
+        );
+        let line = serde_json::to_string(&event).unwrap();
+        assert!(!line.contains('\n'), "an event must fit on one line");
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+    }
+
+    /// A batch's gather lands on the wire as `batch_returned`, derived
+    /// from the variant, and rides one JSONL line like every other kind.
+    #[test]
+    fn the_batch_returned_kind_round_trips_under_the_snake_case_rule() {
+        let kind = EventKind::BatchReturned;
+        let wire = serde_json::to_value(kind).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::Value::String(snake_case(&format!("{kind:?}")))
+        );
+        assert_eq!(wire, "batch_returned");
+        let event = event(
+            0,
+            kind,
+            Author::System,
+            json!({"batch": child().to_string(), "jobs": [child().to_string()]}),
         );
         let line = serde_json::to_string(&event).unwrap();
         assert!(!line.contains('\n'), "an event must fit on one line");

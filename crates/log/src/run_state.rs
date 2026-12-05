@@ -368,7 +368,9 @@ fn runner_kind(kind: EventKind) -> Option<RunnerKind> {
         // Nor is a brief's refresh: it rewrites a file, not a step.
         | EventKind::BriefRefreshed
         // Nor a nudge inside a child's turn.
-        | EventKind::ReplyNudged => None,
+        | EventKind::ReplyNudged
+        // Nor a batch's gather: it lands on a front thread, not a lead.
+        | EventKind::BatchReturned => None,
     }
 }
 

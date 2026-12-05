@@ -1330,6 +1330,15 @@ pub enum Signal<'a> {
         by: &'a aigentic_core::Author,
         mode: Mode,
     },
+    /// A person approved a `start_jobs` batch: `batch` is the proposal's
+    /// event id, which each job's thread records, and `jobs` are started
+    /// in order, each as `JobApproved` would start one.
+    JobsApproved {
+        batch: ulid::Ulid,
+        jobs: &'a [aigentic_log::JobProposed],
+        by: &'a aigentic_core::Author,
+        mode: Mode,
+    },
 }
 
 /// One project in reach, as `read_brief` needs it (issue #123): the name
