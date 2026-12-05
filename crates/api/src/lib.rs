@@ -27,8 +27,9 @@ use ulid::Ulid;
 /// version 9 adds `Notice::Job`, which carries a background job's asks to
 /// the front thread, so a client that could not answer them must refuse;
 /// version 10 adds `AwaitingSwitch`'s `job`, which an older client decodes
-/// as a project switch and would prompt as one while its yes starts a job.
-pub const PROTOCOL_VERSION: u32 = 10;
+/// as a project switch and would prompt as one while its yes starts a job;
+/// version 11 adds `JobState::Queued`, which an older client cannot decode.
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// One line on the wire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -747,6 +748,9 @@ pub struct JobRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum JobState {
+    /// Approved, with its thread made, and waiting for one of the
+    /// `[portfolio] max_jobs` slots.
+    Queued,
     Running,
     /// Parked at a checkpoint: it waits on a person, not on the model.
     WaitingOnYou,
@@ -758,10 +762,11 @@ pub enum JobState {
 }
 
 impl JobState {
-    /// The table's words for the state: `running`, `waiting on you`,
-    /// `done`, or `stopped: <reason>`.
+    /// The table's words for the state: `queued`, `running`, `waiting on
+    /// you`, `done`, or `stopped: <reason>`.
     pub fn words(&self) -> String {
         match self {
+            Self::Queued => "queued".to_owned(),
             Self::Running => "running".to_owned(),
             Self::WaitingOnYou => "waiting on you".to_owned(),
             Self::Done => "done".to_owned(),
@@ -1212,6 +1217,15 @@ mod tests {
         let round = serde_json::to_string(&stopped).unwrap();
         assert_eq!(serde_json::from_str::<JobRow>(&round).unwrap(), stopped);
 
+        let queued = JobRow {
+            state: Some(JobState::Queued),
+            ..job_row()
+        };
+        let round = serde_json::to_string(&queued).unwrap();
+        assert!(round.contains(r#""state":"queued""#), "{round}");
+        assert_eq!(serde_json::from_str::<JobRow>(&round).unwrap(), queued);
+        assert_eq!(JobState::Queued.words(), "queued");
+
         let counting = Notice::Usage {
             thread: thread(),
             tokens_in_window: 48_000,
@@ -1402,7 +1416,7 @@ mod tests {
     /// its log and the client cannot tell.
     #[test]
     fn t7_front_asked_round_trips_and_the_old_frame_still_decodes() {
-        assert_eq!(PROTOCOL_VERSION, 10, "a job's wait moved it");
+        assert_eq!(PROTOCOL_VERSION, 11, "a queued job moved it");
         let asked = StartAsk {
             offered: "web".into(),
             chosen: "api".into(),
@@ -1454,7 +1468,7 @@ mod tests {
     /// (which always named one) still decodes.
     #[test]
     fn t1_list_threads_project_is_optional_on_the_wire() {
-        assert_eq!(PROTOCOL_VERSION, 10, "a job's wait moved it");
+        assert_eq!(PROTOCOL_VERSION, 11, "a queued job moved it");
         let some = Frame::request(
             1,
             Request::ListThreads {
@@ -1769,7 +1783,7 @@ mod tests {
         assert!(
             decode(r#"{"notice":{"kind":"run_status","thread":"01ARZ3NDEKTSV4RRFFQ69G5FAV","status":{"issue":1,"phase":{"phase":"teleported"},"idle_secs":0}}}"#).is_err()
         );
-        assert_eq!(PROTOCOL_VERSION, 10, "a job's wait moved it");
+        assert_eq!(PROTOCOL_VERSION, 11, "a queued job moved it");
     }
 
     /// A job's ask reaches the front thread inside one frame that names

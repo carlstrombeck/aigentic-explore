@@ -171,15 +171,30 @@ from these notes, not from this plan's guesses.
 
 ### Slice 4: slots, the queue and the daily budget
 
-- `[portfolio] max_jobs` (default 4) in the global config caps the
-  number of jobs running at once across every project. Builds count as
-  jobs.
-- An approved job beyond the cap is queued (`job_queued`) and starts
-  oldest first when a slot frees (`job_dequeued`).
-- `[portfolio] daily_budget_usd` caps the spend across all projects,
-  counted by `aigentic stats` from the logs. Reaching it stops new jobs
-  from starting and asks before a running job takes its next turn.
-  Spending past a budget never leaves *ask* (ADR 0002 point 4).
+Built:
+
+- `[portfolio] max_jobs` (default 4) in `config.toml` caps the number of
+  jobs running at once across every project the daemon serves.
+- An approved job's thread is made at once. Past the cap it waits for a
+  slot, oldest first, listed as `queued` on `/jobs` and not counted as
+  working. It is seeded only once it holds a slot.
+- No event marks the queue. A queued job is a job thread with no
+  message. A daemon that stops while one waits leaves exactly that, and
+  at start-up the job gets a return saying it never started. A driver
+  that takes a slot for a job whose return is already posted does not
+  run it.
+- `[portfolio] daily_budget_usd` is checked when a job takes its slot,
+  against what every thread's log spent that UTC day. At or over it, the
+  job is not seeded, and its return says why and costs nothing.
+
+Not built yet:
+
+- Builds don't take a slot. They keep their own limit of one run per
+  issue.
+- A running job is not asked about the budget before its next turn. The
+  budget gates starts only.
+- Starting past the budget has no prompt. The config is read when the
+  daemon starts, so raising the budget means a restart.
 
 ### Slice 5: one view
 
@@ -193,8 +208,9 @@ from these notes, not from this plan's guesses.
 
 ### Slice 6: resume
 
-- On start, the daemon replays `job_queued`, `job_dequeued`,
-  `job_finished` and the `merge` proposals, re-registers worktrees it
+- On start, the daemon replays `job_finished` and the `merge`
+  proposals (a job left queued is already returned as never started, by
+  slice 4), re-registers worktrees it
   finds in the log, and restarts unfinished jobs the way layer 2
   restarts an unfinished run.
 - A worktree on disk that no log names is reported by `doctor` and
@@ -251,10 +267,6 @@ not start one without the slot, budget and approval rules above.
 
 Added, never changed, per `AGENTS.md`:
 
-- `job_queued`: in the front thread. The approved job's proposal event,
-  its project and its position. Written before the wait.
-- `job_dequeued`: in the front thread. The queued job now has a slot and
-  a thread id.
 - `worktree_added` / `worktree_removed`: in the job's thread. The path,
   branch and base commit, so resume and `doctor` know every worktree the
   harness made.

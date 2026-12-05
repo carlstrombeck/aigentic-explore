@@ -157,6 +157,8 @@ struct ConfigFile {
     /// Hold the machine awake while a turn works (issue #47).
     #[serde(default)]
     keep_awake: Option<bool>,
+    #[serde(default)]
+    portfolio: PortfolioSection,
 }
 
 /// `[global]`: the owner's instructions file.
@@ -198,6 +200,49 @@ fn default_result_lines() -> usize {
     3
 }
 
+/// `[portfolio]`: the limits on background jobs across every project
+/// this daemon serves.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct PortfolioSection {
+    /// Jobs that run at once. An approved job past the cap waits, queued,
+    /// for one to end. At least 1.
+    #[serde(default = "default_max_jobs")]
+    pub max_jobs: usize,
+    /// What every thread may spend in a UTC day, in USD, before a queued
+    /// job is refused its start. Absent: no daily limit.
+    #[serde(default)]
+    pub daily_budget_usd: Option<f64>,
+}
+
+impl Default for PortfolioSection {
+    fn default() -> Self {
+        Self {
+            max_jobs: default_max_jobs(),
+            daily_budget_usd: None,
+        }
+    }
+}
+
+fn default_max_jobs() -> usize {
+    4
+}
+
+impl PortfolioSection {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_jobs == 0 {
+            return Err(ConfigError::msg("portfolio.max_jobs must be at least 1"));
+        }
+        if let Some(budget) = self.daily_budget_usd
+            && !(budget.is_finite() && budget > 0.0)
+        {
+            return Err(ConfigError::msg(format!(
+                "portfolio.daily_budget_usd must be above 0, got {budget}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn default_result_bytes() -> usize {
     600
 }
@@ -228,6 +273,9 @@ pub struct Config {
     /// the failure the issue is about, and turning it off is a
     /// deliberate choice.
     pub keep_awake: bool,
+    /// `[portfolio]`: the job cap and the daily budget; defaults when
+    /// absent.
+    pub portfolio: PortfolioSection,
     /// Dotted paths of keys `config_spec` does not list, as the last
     /// parse found them (issue #37). Empty for a `Config` built by hand.
     pub unknown: Vec<String>,
@@ -251,6 +299,7 @@ pub const TOP_KEYS: &[&str] = &[
     "skills",
     "display",
     "keep_awake",
+    "portfolio",
 ];
 pub const PROFILE_KEYS: &[&str] = &[
     "provider",
@@ -274,6 +323,7 @@ pub const PRICES_KEYS: &[&str] = &["input", "output", "cache_read", "cache_write
 pub const GLOBAL_KEYS: &[&str] = &["instructions"];
 pub const DENIED_KEYS: &[&str] = &["denied"];
 pub const DISPLAY_KEYS: &[&str] = &["result_lines", "result_bytes"];
+pub const PORTFOLIO_KEYS: &[&str] = &["max_jobs", "daily_budget_usd"];
 
 /// The spec `config.toml` is checked against (issue #37). `[profiles]` is
 /// a map of user-chosen names, each holding a table of `PROFILE_KEYS`.
@@ -290,6 +340,7 @@ pub fn config_spec() -> Table {
     static GLOBAL: Table = Table::new(GLOBAL_KEYS);
     static DENIED: Table = Table::new(DENIED_KEYS);
     static DISPLAY: Table = Table::new(DISPLAY_KEYS);
+    static PORTFOLIO: Table = Table::new(PORTFOLIO_KEYS);
     static MCP_SERVERS: Table = Table::new(MCP_SERVER_KEYS);
     static TOP: Table = Table::with(
         TOP_KEYS,
@@ -299,6 +350,7 @@ pub fn config_spec() -> Table {
             ("tools", DENIED),
             ("skills", DENIED),
             ("display", DISPLAY),
+            ("portfolio", PORTFOLIO),
             ("mcp_servers", MCP_SERVERS),
         ],
     );
@@ -458,6 +510,7 @@ fn parse_config(text: &str) -> Result<Config, ConfigError> {
             p.validate()
                 .map_err(|e| ConfigError::msg(format!("profile {name:?}: {e}")))?;
         }
+        file.portfolio.validate()?;
         if let Some(u) = &file.utility_profile
             && !profiles.contains_key(u)
         {
@@ -477,6 +530,7 @@ fn parse_config(text: &str) -> Result<Config, ConfigError> {
             denied_skills: file.skills.denied,
             display: file.display,
             keep_awake: file.keep_awake.unwrap_or(true),
+            portfolio: file.portfolio,
             unknown: Vec::new(),
         })
     }
@@ -907,6 +961,10 @@ result_bytes = 800
 [[mcp_servers]]
 name = "docs"
 transport = { stdio = { command = "npx" } }
+
+[portfolio]
+max_jobs = 2
+daily_budget_usd = 5.0
 "#;
 
     /// `FULL_CONFIG` is clean, and a typo among its keys is reported with
@@ -1256,6 +1314,38 @@ working_set_tokens = 96_000
             err.contains("compaction.evict_min_free_percent must be at most 100, got 101"),
             "the message must name the key and the value: {err}"
         );
+    }
+
+    #[test]
+    fn portfolio_limits_default_override_and_refuse_nonsense() {
+        let c = Config::parse(FLAT).unwrap();
+        assert_eq!(
+            c.portfolio,
+            PortfolioSection {
+                max_jobs: 4,
+                daily_budget_usd: None
+            },
+            "an absent [portfolio] caps jobs at 4 and sets no daily budget"
+        );
+        let (c, unknown) = Config::parse_with(FULL_CONFIG).unwrap();
+        assert_eq!(unknown, Vec::<String>::new());
+        assert_eq!(
+            c.portfolio,
+            PortfolioSection {
+                max_jobs: 2,
+                daily_budget_usd: Some(5.0)
+            }
+        );
+        for (section, named) in [
+            ("max_jobs = 0", "portfolio.max_jobs must be at least 1"),
+            ("daily_budget_usd = 0.0", "portfolio.daily_budget_usd"),
+            ("daily_budget_usd = -1.0", "portfolio.daily_budget_usd"),
+        ] {
+            let err = Config::parse(&format!("{FLAT}\n[portfolio]\n{section}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(named), "{section}: {err}");
+        }
     }
 
     #[test]

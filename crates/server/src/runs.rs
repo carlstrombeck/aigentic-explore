@@ -149,6 +149,12 @@ impl Working {
     /// restart keeps the day it started. Called by the run path that takes
     /// the lead's slot, and by a job's driver when it starts.
     pub fn register(&self, lead: Ulid) {
+        self.register_as(lead, JobState::Running);
+    }
+
+    /// [`Working::register`], joining at `state`: a job waiting for a
+    /// slot joins as `Queued`, listed but not counted.
+    pub fn register_as(&self, lead: Ulid, state: JobState) {
         self.0
             .jobs
             .lock()
@@ -157,7 +163,7 @@ impl Working {
                 lead,
                 WorkingJob {
                     day: minted_day(lead),
-                    state: Some(JobState::Running),
+                    state: Some(state),
                 },
             );
         self.recount();
