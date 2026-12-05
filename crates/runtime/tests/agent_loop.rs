@@ -50,6 +50,7 @@ async fn tool_call_round_trip_produces_the_exact_event_sequence() {
                 | Signal::Waiting(_)
                 | Signal::Usage(_)
                 | Signal::JobApproved { .. }
+                | Signal::JobsApproved { .. }
                 | Signal::Note(_) => {}
             },
         )

@@ -1555,6 +1555,7 @@ mod tests {
                 step: Some("implement".into()),
                 front: false,
                 job: false,
+                batch: None,
             })
             .unwrap(),
             parent_event: None,

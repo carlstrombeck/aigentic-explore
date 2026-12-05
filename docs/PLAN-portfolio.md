@@ -101,21 +101,35 @@ its place as the source of evidence, and its notes format
 
 ### Fan-out and gather (read-only)
 
-- `start_jobs(jobs: [{task, brief}])`, with 2 to `max_jobs` entries, all
-  read-only. Like `start_job`, it must be the only call in its reply.
-  It is one `job` decision proposal, and one answer approves or
-  refuses the whole batch.
-- Each job's `thread_started` carries the batch's id in a new optional
-  field, so logs without the field still replay.
-- When the last job of a batch returns, the server appends
-  `batch_returned` to the front thread with every job's outcome and
-  summary. It then starts one front-thread turn that merges them into
-  one answer and names any job that failed. The front thread reads the
-  summaries, never the jobs' threads.
-- On start, a batch whose jobs have all returned but which has no
-  `batch_returned` gets one, exactly once.
-- `/jobs` groups a batch's jobs, and the status line counts how many of
-  a batch are back.
+Built:
+
+- `start_jobs(jobs: [{task, brief}])` takes 2 to 8 jobs, all
+  read-only. Jobs past `[portfolio] max_jobs` wait for a slot like any
+  other job. Like `start_job`, the call must be the only one in its reply.
+  It is one `job` decision proposal whose new `jobs` field lists the
+  work, and one answer approves or refuses the whole batch. A job thread
+  can't propose a batch, and neither can a step thread.
+- The prompt needs no wire change. A client shows a job proposal from
+  its task, so a batch arrives as one read-only job whose task is the
+  numbered list of parts. The protocol stays at 11, and `aigentic exec`
+  declines a batch the way it declines a job.
+- The batch's id is its proposal's event id. Each job's
+  `thread_started` records it in a new optional `batch` field, so older
+  logs still replay. An approved batch uses one job number per job, in
+  the order `inspect_job` counts them.
+- The front's actor, the only writer of its log, appends
+  `batch_returned` once the batch's last return lands. Then it starts a
+  front turn with no new message. Each return is already in context, so
+  `batch_returned` carries only the batch and its job threads, and
+  projects as the instruction to merge them, naming any job that failed.
+  The front reads the summaries, never the jobs' threads.
+- A front that opens holding a batch whose returns all landed but which
+  has no `batch_returned` gathers it then, and the merge turn runs.
+
+Not built yet:
+
+- `/jobs` doesn't group a batch's jobs, and the status line doesn't count
+  how many of a batch are back.
 
 ### Slice 1: run the orchestrator by hand (no code)
 

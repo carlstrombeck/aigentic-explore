@@ -247,6 +247,7 @@ fn log_started_at(base: &Path, folder: &str, project: Option<&str>, root: &Path)
             step: None,
             front: false,
             job: false,
+            batch: None,
         })
         .unwrap(),
         parent_event: None,
@@ -663,6 +664,7 @@ fn hand_written(base: &Path, project: &str, root: &Path, author: Author) -> Ulid
         // never a front thread (issue #84)
         front: false,
         job: false,
+        batch: None,
     };
     log.append(NewEvent {
         kind: EventKind::ThreadStarted,

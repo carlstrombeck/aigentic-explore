@@ -1809,6 +1809,29 @@ mod tests {
             read_only.body,
             "survey the callers\nread-only: it changes no files"
         );
+
+        // A `start_jobs` batch arrives as one read-only job whose task is
+        // the numbered list, so the prompt shows every part.
+        let batch = Menu::job(
+            &aigentic_runtime::harness_tools::jobs_proposal_text(&[
+                "read the parser",
+                "read the loader",
+            ]),
+            true,
+        );
+        assert_eq!(
+            batch.body,
+            "start 2 read-only jobs at once:\n1. read the parser\n2. read the loader\n\
+             read-only: it changes no files"
+        );
+        assert!(
+            batch
+                .plain()
+                .iter()
+                .any(|l| l.contains("2. read the loader")),
+            "{:#?}",
+            batch.plain()
+        );
     }
 
     /// T1 (#82): `Menu::switch` is titled `switch to {project}?`, shows

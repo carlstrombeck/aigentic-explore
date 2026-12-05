@@ -1806,6 +1806,7 @@ async fn three_leads() -> (Fixture, Ulid, Ulid, Ulid) {
                 // never a front thread (issue #84)
                 front: false,
                 job: false,
+                batch: None,
             })
             .unwrap(),
         ),
@@ -2914,6 +2915,7 @@ async fn t15b_a_corrupt_lead_log_refuses_a_new_run() {
                 // never a front thread (issue #84)
                 front: false,
                 job: false,
+                batch: None,
             })
             .unwrap(),
         ),

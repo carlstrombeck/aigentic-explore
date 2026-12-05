@@ -7,9 +7,10 @@ use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 
 use crate::payload::{
-    AssistantMessagePayload, CompactedPayload, CompactionStrategy, ContextEvictedPayload,
-    InterruptedPayload, JobFinishedPayload, JobOutcome, PinnedPayload, ReplyNudgedPayload,
-    ResultsStubbedPayload, SkillLoadedPayload, ToolResultPayload, UserMessagePayload,
+    AssistantMessagePayload, BatchReturnedPayload, CompactedPayload, CompactionStrategy,
+    ContextEvictedPayload, InterruptedPayload, JobFinishedPayload, JobOutcome, PinnedPayload,
+    ReplyNudgedPayload, ResultsStubbedPayload, SkillLoadedPayload, ToolResultPayload,
+    UserMessagePayload,
 };
 use crate::recall::{call_index, cut_chars, short_args};
 use crate::store::LogError;
@@ -395,6 +396,19 @@ pub fn project(events: &[Event]) -> Result<Projection, LogError> {
                     },
                 );
             }
+            EventKind::BatchReturned => {
+                let p: BatchReturnedPayload = payload(event)?;
+                push(
+                    &mut body,
+                    &mut pending_calls,
+                    &mut held,
+                    Message {
+                        role: Role::User,
+                        author: Author::System,
+                        blocks: vec![ContentBlock::Text(batch_marker(p.jobs.len()))],
+                    },
+                );
+            }
             EventKind::ReplyNudged => {
                 let p: ReplyNudgedPayload = payload(event)?;
                 push(
@@ -551,6 +565,16 @@ pub fn job_marker(job_thread: &Ulid, outcome: JobOutcome, cost_usd: f64) -> Stri
     };
     format!(
         "[Background job {job_thread} {how}, cost ${cost_usd:.2}: below is its summary, not its transcript.]"
+    )
+}
+
+/// What the front thread reads once every job of a batch has returned: the
+/// returns are above it, and the work now is to merge them.
+pub fn batch_marker(jobs: usize) -> String {
+    format!(
+        "[All {jobs} background jobs of the batch have returned; their summaries are above.] \
+         Merge them into one answer for the person. Say what each job found, where they agree \
+         and where they disagree, and name any job that failed or was stopped."
     )
 }
 
@@ -1625,6 +1649,29 @@ mod tests {
         );
     }
 
+    /// A batch's gather reaches context as one system note after the
+    /// returns, saying how many jobs came back and that the work now is to
+    /// merge them.
+    #[test]
+    fn a_returned_batch_reaches_context_as_the_merge_instruction() {
+        let mut events = vec![
+            user(0, "compare the libraries"),
+            assistant(1, "on it", false),
+            ended(2),
+        ];
+        events.push(ev(
+            3,
+            EventKind::BatchReturned,
+            Author::System,
+            json!({"batch": Ulid::nil().to_string(), "jobs": [Ulid::nil().to_string(), Ulid::nil().to_string()]}),
+        ));
+        let body = project(&events).unwrap();
+        let last = body.body.last().expect("a message");
+        assert_eq!(last.role, Role::User);
+        assert_eq!(last.blocks, vec![ContentBlock::Text(batch_marker(2))]);
+        assert!(batch_marker(2).starts_with("[All 2 background jobs"));
+    }
+
     /// A brief's refresh changes nothing the model sees: the brief's file
     /// is what reaches context, and a record of its rewrite in the body
     /// would change the cached prefix for no gain.
@@ -1877,6 +1924,7 @@ mod tests {
                 call_id: None,
                 job: None,
                 stage: DecisionStage::Ask,
+                jobs: Vec::new(),
             })
             .unwrap(),
         );

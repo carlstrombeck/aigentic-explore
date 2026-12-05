@@ -466,6 +466,7 @@ async fn pin_and_ask_human_are_harness_tools_in_the_specs() {
             "read_file",
             "recall",
             "start_job",
+            "start_jobs",
             "suggest_project",
             "touch",
             "update_tasks",

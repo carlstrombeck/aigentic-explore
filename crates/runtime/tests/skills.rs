@@ -100,6 +100,7 @@ async fn the_prefix_lists_skills_after_pins_and_offers_load_skill() {
             "pin",
             "recall",
             "start_job",
+            "start_jobs",
             "suggest_project",
             "update_tasks"
         ]
@@ -144,6 +145,7 @@ async fn without_skills_there_is_no_prefix_block_and_no_load_skill() {
             "pin",
             "recall",
             "start_job",
+            "start_jobs",
             "suggest_project",
             "update_tasks"
         ]

@@ -1203,6 +1203,7 @@ impl ThreadTable {
                 step: None,
                 front,
                 job: false,
+                batch: None,
             },
         )?;
         self.index.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -1254,6 +1255,20 @@ impl ThreadTable {
         root: &Path,
         by: Author,
     ) -> Result<Ulid, ThreadError> {
+        self.create_job_in(front, project, root, by, None)
+    }
+
+    /// [`ThreadTable::create_job`], for a job of a `start_jobs` batch:
+    /// `batch` is the batch proposal's event id, which the masthead
+    /// records so the front can gather the batch's returns.
+    pub fn create_job_in(
+        &self,
+        front: Ulid,
+        project: &str,
+        root: &Path,
+        by: Author,
+        batch: Option<Ulid>,
+    ) -> Result<Ulid, ThreadError> {
         // The log sits with every other thread's; `root` is where the
         // job works.
         let root = Root {
@@ -1285,6 +1300,7 @@ impl ThreadTable {
                 step: None,
                 front: false,
                 job: true,
+                batch,
             },
         )?;
         self.index.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -1583,7 +1599,7 @@ impl ThreadTable {
 
     /// `job`'s place among `front`'s jobs, counted from 1 in the order
     /// they were made, as the front thread numbers them.
-    fn job_number_of(&self, job: Ulid, front: Ulid) -> usize {
+    pub(crate) fn job_number_of(&self, job: Ulid, front: Ulid) -> usize {
         self.job_threads()
             .into_iter()
             .filter(|(id, of)| *of == front && *id <= job)
@@ -1615,6 +1631,18 @@ impl ThreadTable {
             .filter_map(|id| self.events_from(id, 0).ok())
             .map(|events| crate::jobs::spent_on(&events, day))
             .sum()
+    }
+
+    /// The `start_jobs` batch `job` belongs to, from its masthead; `None`
+    /// for a job started alone, any other thread, or a log that cannot be
+    /// read.
+    pub fn batch_of(&self, job: Ulid) -> Option<Ulid> {
+        self.events_from(job, 0)
+            .ok()?
+            .into_iter()
+            .find(|e| e.kind == EventKind::ThreadStarted)
+            .and_then(|e| serde_json::from_value::<ThreadStartedPayload>(e.payload).ok())
+            .and_then(|p| p.batch)
     }
 
     /// Every job thread the index knows, with the front thread it reports
@@ -2706,6 +2734,7 @@ mod tests {
                 step: step.map(str::to_owned),
                 front: false,
                 job,
+                batch: None,
             })
             .unwrap(),
             parent_event: None,

@@ -1,15 +1,20 @@
 # Lead and workers
 
-Status: step 0 of the fan-out order in `docs/PLAN-portfolio.md`, 2026-12-05
+Status: read-only fan-out built, 2026-12-05 · `docs/PLAN-portfolio.md` has the order
 
 The pattern: a lead reads a task, hands parts of it to three or four
 workers that run at the same time, and merges what they bring back. In
 this harness the lead is the front thread (ADR 0002) and a worker is a
-background job (`start_job`). Workers already run in parallel, because
-each approved job is its own task in the daemon. What the harness still
-lacks is listed in the plan: proposing several jobs in one go, a step
-that waits for all of them and merges, and a separate working copy for
-each worker that writes.
+background job. A worker that writes files still shares the project's
+working copy, so for now a batch is read-only; a working copy per
+writing job is the plan's next step.
+
+The front thread's model proposes a batch with `start_jobs`: two to
+eight read-only jobs, each with a task and a brief, approved with one
+answer. The jobs run at the same time, up to `[portfolio] max_jobs`, with
+the rest waiting for a slot. When the last one returns, the front thread
+starts a turn on its own and merges their summaries into one answer.
+`docs/PLAN-portfolio.md` (fan-out and gather) has the details.
 
 This page covers what the harness takes from the usual multi-agent
 stack, and how to set up the parts that need no code: skills and MCP

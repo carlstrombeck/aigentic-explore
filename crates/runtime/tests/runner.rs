@@ -323,6 +323,7 @@ impl RunnerHost for FakeHost {
                 step: Some(step.to_owned()),
                 front: false,
                 job: false,
+                batch: None,
             })
             .expect("thread_started serialises"),
             parent_event: None,

@@ -92,6 +92,11 @@ pub struct ThreadStartedPayload {
     /// step's child. A line written before the field reads `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job: bool,
+    /// The `start_jobs` batch a job's thread belongs to: the batch
+    /// proposal's event id on the front thread. `None` for a job started
+    /// alone, for every other thread, and on older lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Ulid>,
 }
 
 /// Token usage for one model call, as persisted. The token fields mirror
@@ -976,6 +981,16 @@ pub struct JobFinishedPayload {
     pub cost_usd: f64,
 }
 
+/// Payload of a `batch_returned` event, appended to the front thread once
+/// every job of a `start_jobs` batch has returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchReturnedPayload {
+    /// The batch proposal's event id on the front thread.
+    pub batch: Ulid,
+    /// The batch's job threads, in the order they were started.
+    pub jobs: Vec<Ulid>,
+}
+
 /// One planned test: its id, what it checks, and how its expected value
 /// is derived (§4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1176,6 +1191,10 @@ pub struct DecisionProposedPayload {
     /// other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobProposed>,
+    /// A `start_jobs` proposal's work, one entry per job, answered as one.
+    /// Empty on every other proposal and on older lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<JobProposed>,
     #[serde(default)]
     pub stage: DecisionStage,
 }
@@ -1297,6 +1316,7 @@ mod tests {
             call_id: Some("c1".into()),
             job: None,
             stage: DecisionStage::Ask,
+            jobs: Vec::new(),
         };
         let value = serde_json::to_value(&proposed).unwrap();
         assert_eq!(value["kind"], "project");
@@ -1369,6 +1389,7 @@ mod tests {
             call_id: Some("c1".into()),
             job: Some(job.clone()),
             stage: DecisionStage::Ask,
+            jobs: Vec::new(),
         };
         let value = serde_json::to_value(&proposed).unwrap();
         assert_eq!(
@@ -1395,6 +1416,7 @@ mod tests {
             call_id: None,
             job: None,
             stage: DecisionStage::Ask,
+            jobs: Vec::new(),
         };
         let value = serde_json::to_value(&proposed).unwrap();
         assert!(value.get("job").is_none(), "no job key: {value}");
@@ -1489,6 +1511,7 @@ mod tests {
             step: None,
             front: false,
             job: false,
+            batch: None,
         };
         let value = serde_json::to_value(&started).unwrap();
         assert_eq!(

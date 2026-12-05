@@ -538,6 +538,7 @@ fn append_started(log: &mut ThreadLog, project: Option<&str>, root: &Path, by: &
             // never a front thread (issue #84)
             front: false,
             job: false,
+            batch: None,
         })
         .unwrap(),
         parent_event: None,

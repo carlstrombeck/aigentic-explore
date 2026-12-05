@@ -3616,6 +3616,7 @@ api_key_env = "TENSORX_API_KEY"
                 step: parent_thread.map(|_| "implement".into()),
                 front: false,
                 job: false,
+                batch: None,
             })
             .unwrap(),
             "created_at": at,
@@ -5835,6 +5836,7 @@ api_key_env = "TENSORX_API_KEY"
                 step: None,
                 front: false,
                 job: false,
+                batch: None,
             })
             .unwrap(),
             "created_at": at,
@@ -6430,6 +6432,7 @@ api_key_env = "TENSORX_API_KEY"
                     call_id: Some(call_id),
                     job: None,
                     stage: DecisionStage::Ask,
+                    jobs: Vec::new(),
                 })
                 .unwrap(),
                 "created_at": at,

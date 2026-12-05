@@ -35,6 +35,8 @@ pub struct DecisionRecord {
     /// in, and a `Corrected` answer names the project it belongs to
     /// instead.
     pub job: Option<JobProposed>,
+    /// A `start_jobs` proposal's jobs, answered as one; empty otherwise.
+    pub jobs: Vec<JobProposed>,
     pub reason: String,
     pub answer: Option<RecordedAnswer>,
     /// Raised while no turn ran (issue #85): the payload's `call_id`
@@ -91,6 +93,7 @@ pub fn decision_records(events: &[Event]) -> DecisionFold {
                             proposal: p.proposal,
                             target: p.target,
                             job: p.job,
+                            jobs: p.jobs,
                             reason: p.reason,
                             answer: None,
                             startup: is_startup_call(p.call_id.as_deref()),
@@ -191,6 +194,7 @@ mod tests {
                 call_id: None,
                 job: None,
                 stage: DecisionStage::Ask,
+                jobs: Vec::new(),
             })
             .unwrap(),
         )
@@ -265,6 +269,7 @@ mod tests {
                 call_id: Some("c1".into()),
                 job: Some(job.clone()),
                 stage: DecisionStage::Ask,
+                jobs: Vec::new(),
             })
             .unwrap(),
         );

@@ -954,6 +954,7 @@ fn killed_while_parked_log(dir: &std::path::Path, thread: Ulid) -> ThreadLog {
             call_id: Some("c1".into()),
             job: None,
             stage: DecisionStage::Ask,
+            jobs: Vec::new(),
         })
         .unwrap(),
         parent_event: Some(parent.id),

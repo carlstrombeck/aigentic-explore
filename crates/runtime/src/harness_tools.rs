@@ -58,6 +58,26 @@ pub const SUGGEST_PROJECT: &str = "suggest_project";
 /// it so a call can be refused honestly.
 pub const START_JOB: &str = "start_job";
 
+/// The batch proposal: several read-only jobs the model wants run at
+/// once, answered by a person as one. Their returns are gathered, and the
+/// front thread is asked to merge them once the last one is back.
+pub const START_JOBS: &str = "start_jobs";
+
+/// How many jobs one `start_jobs` call may propose. Past
+/// `[portfolio] max_jobs`, the rest wait for a slot.
+pub const MAX_BATCH: usize = 8;
+
+/// What `start_jobs`' description says.
+pub const START_JOBS_DESCRIPTION: &str = "Propose several read-only background jobs that run at the same time, for work that splits into independent parts (research a question from several sides, read several areas of a codebase). The person answers once for all of them. Each job gets its own thread and works only from its brief. When every job has returned, you are asked to merge their summaries into one answer. Call it alone.";
+
+/// The refusal of a `start_jobs` call with too few or too many jobs.
+pub fn batch_size_text(got: usize) -> String {
+    format!(
+        "a batch is 2 to {MAX_BATCH} jobs, and this one has {got}: use start_job for one job, \
+         or split the work into fewer, larger parts"
+    )
+}
+
 /// The tool a front thread's model reads one of its jobs' live line with.
 pub const INSPECT_JOB: &str = "inspect_job";
 
@@ -121,6 +141,24 @@ pub struct StartJobArgs {
     /// changes a file.
     #[serde(default)]
     pub read_only: bool,
+}
+
+/// A `start_jobs` call's arguments: every job's task and brief. All of a
+/// batch's jobs are read-only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartJobsArgs {
+    pub jobs: Vec<BatchJob>,
+}
+
+/// One job of a `start_jobs` batch.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchJob {
+    /// The job in one line: what it should come back having done.
+    pub task: String,
+    /// What the job's own thread reads first.
+    pub brief: String,
 }
 
 /// A `read_brief` call's arguments (issue #123).
@@ -190,6 +228,29 @@ pub fn job_declined_text(task: &str) -> String {
         "declined: no background job for {}; carry on in this thread",
         first_line(task)
     )
+}
+
+/// What a batch proposal asks, as the person reads it: how many jobs, then
+/// each one's task on its own numbered line.
+pub fn jobs_proposal_text(tasks: &[&str]) -> String {
+    let mut text = format!("start {} read-only jobs at once:", tasks.len());
+    for (n, task) in tasks.iter().enumerate() {
+        text.push_str(&format!("\n{}. {}", n + 1, first_line(task)));
+    }
+    text
+}
+
+/// The tool result when a person approved a batch.
+pub fn jobs_approved_text(count: usize) -> String {
+    format!(
+        "approved: {count} background jobs; their summaries will come back here, and once the \
+         last one has, you will be asked to merge them"
+    )
+}
+
+/// The tool result when a person declined a batch.
+pub fn jobs_declined_text(count: usize) -> String {
+    format!("declined: none of the {count} background jobs; carry on in this thread")
 }
 
 /// The refusal of a `start_job` call whose task says nothing.
@@ -939,6 +1000,35 @@ pub fn start_job_spec() -> ToolSpec {
     }
 }
 
+pub fn start_jobs_spec() -> ToolSpec {
+    ToolSpec {
+        name: START_JOBS.into(),
+        description: START_JOBS_DESCRIPTION.into(),
+        schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "jobs": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": MAX_BATCH,
+                    "description": "The jobs, each an independent part of the work.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "task": {"type": "string", "description": "The job in one line: what it should come back having done."},
+                            "brief": {"type": "string", "description": "What the job's own thread reads first: its part of the work and how to know it is done. The job starts with no other context from this conversation."}
+                        },
+                        "required": ["task", "brief"]
+                    }
+                }
+            },
+            "required": ["jobs"]
+        }),
+    }
+}
+
 pub fn inspect_job_spec() -> ToolSpec {
     ToolSpec {
         name: INSPECT_JOB.into(),
@@ -983,6 +1073,7 @@ pub fn is_harness_tool(name: &str) -> bool {
             | FINISH_STEP
             | SUGGEST_PROJECT
             | START_JOB
+            | START_JOBS
             | INSPECT_JOB
     )
 }
@@ -1091,7 +1182,7 @@ impl Runtime {
             ASK_HUMAN if self.job.is_some() && self.decisions.is_none() => {
                 err(JOB_ASKS_NOBODY.into())
             }
-            START_JOB if self.job.is_some() => err(JOB_STARTS_NO_JOB.into()),
+            START_JOB | START_JOBS if self.job.is_some() => err(JOB_STARTS_NO_JOB.into()),
             SUGGEST_PROJECT if self.job.is_some() => err(JOB_STAYS_PUT.into()),
             PIN => match serde_json::from_value::<PinArgs>(call.args.clone()) {
                 Ok(args) => {
@@ -1302,6 +1393,14 @@ impl Runtime {
                 }
                 Err(e) => err(format!("invalid arguments: {e}")),
             },
+            START_JOBS => match serde_json::from_value::<StartJobsArgs>(call.args.clone()) {
+                Ok(args) => {
+                    let (result, who) = self.start_jobs(call, args, cancel, observe).await?;
+                    by = who;
+                    result
+                }
+                Err(e) => err(format!("invalid arguments: {e}")),
+            },
             other => err(format!("unknown harness tool: {other}")),
         };
         Ok((result, by))
@@ -1327,6 +1426,7 @@ impl Runtime {
             call_id: Some(id.clone()),
             job: None,
             stage: DecisionStage::Ask,
+            jobs: Vec::new(),
         };
         let proposal = self.append(
             EventKind::DecisionProposed,
@@ -1421,6 +1521,7 @@ impl Runtime {
                 read_only: args.read_only,
             }),
             stage: DecisionStage::Ask,
+            jobs: Vec::new(),
         };
         let proposal = self.append(
             EventKind::DecisionProposed,
@@ -1470,6 +1571,163 @@ impl Runtime {
                     Ok((refused(&id, &not_answered_text(&note)), Author::System))
                 }
             },
+        }
+    }
+
+    /// Ask for a batch of read-only jobs, answered as one. The same path as
+    /// `start_job`: the proposal is written before the wait, and the work
+    /// it approves is started by the code that reads the answer.
+    async fn start_jobs(
+        &mut self,
+        call: &ToolCall,
+        args: StartJobsArgs,
+        cancel: &crate::CancelToken,
+        observe: &mut (dyn FnMut(Signal<'_>) + Send),
+    ) -> Result<(ToolResult, Author), RuntimeError> {
+        let id = call.id.clone();
+        if self.step().is_some() {
+            return Ok((refused(&id, STEP_REFUSED), Author::System));
+        }
+        let Some(project) = self.current_project() else {
+            return Ok((refused(&id, NOT_IN_PROJECT), Author::System));
+        };
+        if !(2..=MAX_BATCH).contains(&args.jobs.len()) {
+            return Ok((
+                refused(&id, &batch_size_text(args.jobs.len())),
+                Author::System,
+            ));
+        }
+        if args.jobs.iter().any(|j| j.task.trim().is_empty()) {
+            return Ok((refused(&id, TASK_REQUIRED), Author::System));
+        }
+        if args.jobs.iter().any(|j| j.brief.trim().is_empty()) {
+            return Ok((refused(&id, BRIEF_REQUIRED), Author::System));
+        }
+
+        let jobs: Vec<JobProposed> = args
+            .jobs
+            .iter()
+            .map(|j| JobProposed {
+                task: j.task.clone(),
+                brief: j.brief.clone(),
+                read_only: true,
+            })
+            .collect();
+        let tasks: Vec<&str> = jobs.iter().map(|j| j.task.as_str()).collect();
+        let text = jobs_proposal_text(&tasks);
+        let payload = DecisionProposedPayload {
+            kind: DecisionKind::Job,
+            proposal: text.clone(),
+            target: Some(project.clone()),
+            reason: JOB_REASON.to_owned(),
+            call_id: Some(id.clone()),
+            job: None,
+            jobs: jobs.clone(),
+            stage: DecisionStage::Ask,
+        };
+        let proposal = self.append(
+            EventKind::DecisionProposed,
+            Author::Agent(self.agent.clone()),
+            serde_json::to_value(payload).expect("serialisable"),
+            None,
+            observe,
+        )?;
+        let Some(decisions) = self.decisions.clone() else {
+            let note = NO_ONE_TO_ANSWER.to_owned();
+            self.withdraw_switch(proposal.id, note.clone(), observe)?;
+            return Ok((refused(&id, &not_answered_text(&note)), Author::System));
+        };
+
+        // A client prompts a job proposal from its task alone, so the
+        // batch's numbered list rides as the task of one read-only job.
+        let pending = crate::Pending::Switch {
+            call_id: id.clone(),
+            project,
+            reason: JOB_REASON.to_owned(),
+            job: Some(JobProposed {
+                task: text,
+                brief: String::new(),
+                read_only: true,
+            }),
+        };
+        let rx = decisions.register(pending.clone());
+        observe(Signal::Waiting(&pending));
+        let answer = tokio::select! {
+            biased;
+            _by = cancel.cancelled() => {
+                decisions.withdraw(&id);
+                crate::SwitchAnswer::Withdrawn(TURN_INTERRUPTED.to_owned())
+            }
+            decided = rx => match decided {
+                Ok(crate::Answered::Switch { answer, by: who, ctx }) => {
+                    // Nothing moves, so a context handed over is not used.
+                    if let Some((_, ack)) = ctx.take() {
+                        let _ = ack.send(Err(JOB_NO_TARGET.to_owned()));
+                    }
+                    return self.apply_jobs(&id, &jobs, proposal.id, answer, who, observe);
+                }
+                _ => crate::SwitchAnswer::Withdrawn(NO_ONE_TO_ANSWER.to_owned()),
+            },
+        };
+        self.apply_jobs(&id, &jobs, proposal.id, answer, Author::System, observe)
+    }
+
+    /// Record a person's answer to a batch and say what it was. A `yes`
+    /// signals the batch, named by its proposal's event id, for the daemon
+    /// to start.
+    fn apply_jobs(
+        &mut self,
+        id: &str,
+        jobs: &[JobProposed],
+        proposal: ulid::Ulid,
+        answer: crate::SwitchAnswer,
+        who: Author,
+        observe: &mut (dyn FnMut(Signal<'_>) + Send),
+    ) -> Result<(ToolResult, Author), RuntimeError> {
+        match answer {
+            crate::SwitchAnswer::Yes => {
+                self.append_decision_answered(
+                    DecisionAnswer::Yes,
+                    None,
+                    None,
+                    who.clone(),
+                    proposal,
+                    observe,
+                )?;
+                observe(Signal::JobsApproved {
+                    batch: proposal,
+                    jobs,
+                    by: &who,
+                    mode: self.mode,
+                });
+                Ok((said(id, jobs_approved_text(jobs.len())), who))
+            }
+            crate::SwitchAnswer::No => {
+                self.append_decision_answered(
+                    DecisionAnswer::No,
+                    None,
+                    None,
+                    who.clone(),
+                    proposal,
+                    observe,
+                )?;
+                Ok((said(id, jobs_declined_text(jobs.len())), who))
+            }
+            crate::SwitchAnswer::Corrected(where_it_belongs) => {
+                self.append_decision_answered(
+                    DecisionAnswer::Corrected,
+                    Some(where_it_belongs.clone()),
+                    None,
+                    who.clone(),
+                    proposal,
+                    observe,
+                )?;
+                Ok((said(id, corrected_text(&where_it_belongs)), who))
+            }
+            crate::SwitchAnswer::Withdrawn(note) => {
+                self.withdraw_switch(proposal, note.clone(), observe)?;
+                Ok((refused(id, &not_answered_text(&note)), Author::System))
+            }
         }
     }
 
@@ -1708,6 +1966,7 @@ impl Runtime {
             call_id: Some(call_id.clone()),
             job: None,
             stage: DecisionStage::Ask,
+            jobs: Vec::new(),
         };
         let proposal = self.append(
             EventKind::DecisionProposed,

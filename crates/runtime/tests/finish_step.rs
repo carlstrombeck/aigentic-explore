@@ -194,12 +194,12 @@ async fn t9_finish_step_is_offered_only_in_a_step_thread() {
 
     let r = rig(vec![], Some(&["git push"]));
     let names: Vec<String> = r.runtime.tool_specs().into_iter().map(|s| s.name).collect();
-    // The expected list is the plain one's, without `suggest_project`
-    // and `start_job` (a proposal needs a person, so a step thread never
-    // offers one), plus the new name, sorted.
+    // The expected list is the plain one's, without `suggest_project`,
+    // `start_job` and `start_jobs` (a proposal needs a person, so a step
+    // thread never offers one), plus the new name, sorted.
     let mut expected: Vec<String> = plain_names
         .iter()
-        .filter(|n| !matches!(n.as_str(), "suggest_project" | "start_job"))
+        .filter(|n| !matches!(n.as_str(), "suggest_project" | "start_job" | "start_jobs"))
         .cloned()
         .collect();
     expected.push("finish_step".into());

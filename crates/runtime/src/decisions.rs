@@ -411,6 +411,7 @@ impl Runtime {
                 call_id: Some(call_id),
                 job: None,
                 stage: DecisionStage::Ask,
+                jobs: Vec::new(),
             })
             .expect("serialisable"),
             None,
