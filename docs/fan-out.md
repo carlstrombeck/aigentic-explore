@@ -16,9 +16,45 @@ the rest waiting for a slot. When the last one returns, the front thread
 starts a turn on its own and merges their summaries into one answer.
 `docs/PLAN-portfolio.md` (fan-out and gather) has the details.
 
-This page covers what the harness takes from the usual multi-agent
-stack, and how to set up the parts that need no code: skills and MCP
-servers.
+This page covers how to try it, what the harness takes from the usual
+multi-agent stack, and how to set up the parts that need no code:
+skills and MCP servers.
+
+## Try it
+
+Install `aigentic` from this repository and configure a model as in the
+README's "Getting started". Any OpenAI-compatible endpoint or Anthropic
+works. Set the profile's `max_context_tokens` to the model's window;
+`aigentic doctor` warns when it is missing. Then:
+
+1. **Set the limits** in `~/.config/aigentic/config.toml`:
+
+   ```toml
+   [portfolio]
+   max_jobs = 4             # jobs that run at once; the rest wait for a slot
+   daily_budget_usd = 10.0  # optional: past this, no new job starts that UTC day
+   ```
+
+   Check the setup with `aigentic doctor --probe`.
+2. **Make the folder a project.** A thread in no project is refused a
+   batch: `cd ~/Projects/some-repo && aigentic project init`.
+3. **Start the front thread** with `aigentic`.
+4. **Ask for work that splits into independent parts**, for example:
+   "Compare serde, rkyv and bincode for our log format. Look at each one
+   separately, then give me one recommendation." If the model doesn't
+   fan out by itself, say so: "use start_jobs, one job per library".
+5. **Approve once.** One prompt lists every part, and `y` starts them
+   all. `/jobs` lists them as they run, and `/jobs <n>` opens one,
+   read-only.
+6. **Wait for the merge.** When the last job returns, the front thread
+   starts a turn on its own and writes one answer from every job's
+   summary, naming any job that failed or was stopped.
+7. **Check the cost** with `/cost` in the thread, or `aigentic stats`
+   afterwards.
+
+Today a batch is 2 to 8 jobs, every job is read-only, `/jobs` doesn't
+group a batch's jobs together, and the config is read when the daemon
+starts, so a changed budget needs a restart.
 
 ## What is taken, and what is not
 
